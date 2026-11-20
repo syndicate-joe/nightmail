@@ -97,7 +97,7 @@ function InboxChoice({ name, query, value, onChange, disabled, error, none }: { 
   return <fieldset className="settings-key-domains" disabled={disabled} aria-describedby={error ? `${name}-error` : undefined}>
     <legend className="ui-field__label">Inbox</legend>
     {query.isPending && !query.isError ? <p className="muted" role="status">Loading inboxes…</p> : !inboxes.length && !query.isError ? <div className="keys-form-note">{none}</div>
-      : <div className="settings-key-domain-options">{inboxes.map(box => <label key={box.id} className="keys-choice">
+      : <div className="settings-key-domain-options">{inboxes.map(box => <label key={box.id} className="ui-choice">
         <input type="radio" name={name} value={box.id} checked={value === box.id} onChange={() => onChange(box.id)} />
         <span>{box.name ? <>{box.name} · </> : null}<PrivateAddress value={box.address} /></span>
       </label>)}</div>}
@@ -313,7 +313,7 @@ function ApiKeyForm({ open, onOpenChange, onPending, onCreated, initial, editing
       <Field label="Name" htmlFor="key-name" error={nameError}><Input id="key-name" value={name} maxLength={100} onChange={event => setName(event.target.value)} autoFocus={!editing} required disabled={pending} placeholder={placeholder} /></Field>
       <fieldset className="keys-purpose" disabled={pending}>
         <legend className="ui-field__label">What it can reach</legend>
-        {choices.map(item => <label key={item.value} className="keys-choice">
+        {choices.map(item => <label key={item.value} className="ui-choice">
           <input type="radio" name="key-purpose" value={item.value} checked={purpose === item.value} onChange={() => { setPurpose(item.value); setErrors({}); write.reset() }} />
           <span>{item.label}</span>
         </label>)}
@@ -327,7 +327,7 @@ function ApiKeyForm({ open, onOpenChange, onPending, onCreated, initial, editing
         none={<Link to="/receiving/inboxes" onClick={() => onOpenChange(false)}>Create an agent inbox</Link>} />}
       {!workspace && <fieldset className="keys-purpose" disabled={pending}>
         <legend className="ui-field__label">What it can do</legend>
-        {[{ value: 'read' as const, label: 'Read' }, { value: 'reply' as const, label: 'Read and reply' }, ...was?.mail.includes('send') && !was.mail.includes('read') ? [{ value: 'send' as const, label: 'Reply only' }] : []].map(item => <label key={item.value} className="keys-choice">
+        {[{ value: 'read' as const, label: 'Read' }, { value: 'reply' as const, label: 'Read and reply' }, ...was?.mail.includes('send') && !was.mail.includes('read') ? [{ value: 'send' as const, label: 'Reply only' }] : []].map(item => <label key={item.value} className="ui-choice">
           <input type="radio" name="key-mail" checked={reading === item.value} onChange={() => setReading(item.value)} />
           <span>{item.label}</span>
         </label>)}
@@ -337,7 +337,7 @@ function ApiKeyForm({ open, onOpenChange, onPending, onCreated, initial, editing
       </fieldset>}
       <fieldset className="keys-purpose" disabled={pending} aria-describedby={expiryError ? 'key-expiry-error' : undefined}>
         <legend className="ui-field__label">Expiry</legend>
-        {[{ value: false, label: purpose === 'inbox' ? 'When its inbox ends' : 'Never expires' }, { value: true, label: 'On a date (UTC)' }].map(item => <label key={item.label} className="keys-choice">
+        {[{ value: false, label: purpose === 'inbox' ? 'When its inbox ends' : 'Never expires' }, { value: true, label: 'On a date (UTC)' }].map(item => <label key={item.label} className="ui-choice">
           <input type="radio" name="key-expiry" checked={expires === item.value} onChange={() => { setExpires(item.value); setExpiryTouched(true); clearError('expiresAt') }} />
           <span>{item.label}</span>
         </label>)}
@@ -443,7 +443,7 @@ function SmtpLoginForm({ open, onOpenChange, onPending, onCreated }: FormProps) 
     <Field label="Name" htmlFor="smtp-login-name" error={errors.name || fieldError(create.error, 'name')}><Input id="smtp-login-name" value={name} maxLength={100} onChange={event => setName(event.target.value)} autoFocus required disabled={pending} placeholder="Sign-in emails" autoComplete="off" /></Field>
     <fieldset className="keys-purpose" disabled={pending}>
       <legend className="ui-field__label">Sends from</legend>
-      {([['domains', 'Chosen domains'], ['addresses', 'Chosen addresses']] as const).map(([value, label]) => <label key={value} className="keys-choice">
+      {([['domains', 'Chosen domains'], ['addresses', 'Chosen addresses']] as const).map(([value, label]) => <label key={value} className="ui-choice">
         <input type="radio" name="smtp-login-scope" value={value} checked={scope === value} onChange={() => { setScope(value); setErrors({}); create.reset() }} />
         <span>{label}</span>
       </label>)}

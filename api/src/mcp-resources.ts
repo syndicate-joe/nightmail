@@ -52,7 +52,7 @@ const resources: Record<string, { label: string; actions: Record<string, string>
     query: 'queryAudience', plan: 'planAudienceMutation', apply: 'applyAudiencePlan',
   } },
   lists: { label: 'Contact lists', actions: {
-    list: 'listContactLists', get: 'getContactList', create: 'createContactList', update: 'updateContactList', delete: 'deleteContactList', members: 'listListMembers', addMembers: 'addListMembers', removeMember: 'removeListMember',
+    list: 'listContactLists', get: 'getContactList', create: 'createContactList', update: 'updateContactList', delete: 'deleteContactList', members: 'listListMembers', addMembers: 'addListMembers', removeMember: 'removeListMember', merge: 'mergeContactLists',
   } },
   segments: { label: 'Dynamic contact segments', actions: {
     list: 'listSegments', get: 'getSegment', create: 'createSegment', update: 'updateSegment', delete: 'deleteSegment', preview: 'previewSegment',
@@ -124,8 +124,10 @@ export function earlierResourceActions(name: string): Readonly<Record<string, st
   return Object.hasOwn(earlierResources, name) ? earlierResources[name] : undefined;
 }
 
-// Optional pagination is uniform across resources; list it once at the tool level.
 const commonArgs = new Set(['search', 'from', 'subjectContains', 'ifMatch']);
+// Pagination, the retry key and the confirmation are the same on every action that takes them: a resource lists each
+// once at the tool level instead of on every branch. A write's branch still names confirm among its required fields.
+const sharedArgs: Record<string, Schema> = { cursor: {}, limit: {}, idempotencyKey: { type: 'string' }, confirm: { const: true } };
 const commonBodyFields = new Set(['name', 'type', 'from', 'to', 'subject', 'text', 'html', 'email', 'ttlSeconds']);
 type Schema = Record<string, any>;
 
@@ -174,11 +176,10 @@ export function resourceTools(operations: ReadonlyMap<string, McpOperation>): To
     const description = [label,...notes].join('. ')+'.';
     const oneOf = visible.map(({ action, op }) => {
       const { $defs = {}, properties = {}, required = [] } = op.tool.inputSchema;
-      const fields = Object.entries(properties).filter(([k]) => required.includes(k) || commonArgs.has(k));
+      const fields = Object.entries(properties).filter(([k]) => (required.includes(k) || commonArgs.has(k)) && !Object.hasOwn(sharedArgs, k));
       return { properties: { action: { const: action }, ...Object.fromEntries(fields.map(([k, v]) => [k, fieldSummary(v as Schema, $defs as Schema)])) }, ...(required.length ? { required } : {}) };
     });
-    // The optional retry key, like pagination, is uniform. List it once per resource instead of on every write.
-    const shared=Object.fromEntries(['cursor','limit','idempotencyKey'].flatMap(k=>{const op=visible.find(x=>x.op.tool.inputSchema.properties?.[k])?.op;return op?[[k,k==='idempotencyKey'?{type:'string'}:{}]]:[]}));
+    const shared=Object.fromEntries(Object.entries(sharedArgs).filter(([k])=>visible.some(x=>x.op.tool.inputSchema.properties?.[k])));
     return [{ name, description, inputSchema: { type: 'object' as const, properties: { action: { enum: visible.map(x => x.action) },...shared }, required: ['action'], oneOf },
       annotations: { readOnlyHint: visible.every(x => x.op.tool.annotations?.readOnlyHint), destructiveHint: visible.some(x => x.op.tool.annotations?.destructiveHint), openWorldHint: true } }];
   }).concat([describeTool]);
