@@ -60,6 +60,13 @@ export class SupportIntake extends DurableObject<Env> {
     return { ok: true };
   }
 
+  /** The sweep (replay.ts): blocked work runs now. */
+  async wake() {
+    const woken = this.work.wake();
+    await this.work.arm();
+    return { woken };
+  }
+
   override async alarm() {
     await this.work.drain(item => this.run(item), (item, state) => {
       if (item.kind === 'message' && (state === 'done' || state === 'held' || state === 'dead'))

@@ -279,6 +279,14 @@ export class SupportConversation extends DurableObject<Env> {
     return { added };
   }
 
+  /** The sweep (replay.ts): blocked work runs now. */
+  async wake() {
+    if (!this.meta()) return { woken: 0 };
+    const woken = this.work.wake();
+    await this.arm();
+    return { woken };
+  }
+
   // ---------- the socket ----------
 
   override async fetch(request: Request): Promise<Response> {
