@@ -41,7 +41,8 @@ export type ServerMessage =
 
 export type ClientMessage =
   | { type: 'user.message'; clientMessageId: string; text: string; attachments?: string[] }
-  | { type: 'consent.respond'; requestId: string; decision: 'allow'; handoff: string }
+  // handoff: ignored by the current support Worker (Nightmail decides), kept for one release for the previous one.
+  | { type: 'consent.respond'; requestId: string; decision: 'allow'; handoff?: string }
   | { type: 'consent.respond'; requestId: string; decision: 'deny' }
   | { type: 'human.request' }
   | { type: 'cancel' }
@@ -91,7 +92,8 @@ export interface SupportTransport {
   /** Opens (or resumes) the conversation. Safe to call again after going offline. */
   connect(): void
   send(message: ClientMessage): boolean
-  /** Allow on a consent card: gets a handoff that shares content, then answers the request with it (deny if that fails). */
+  /** Allow on a consent card: tells Nightmail (content access for this chat), then answers the request; the Worker checks
+   *  Nightmail's answer itself. */
   allowContent(requestId: string): Promise<void>
   /** Forgets this conversation and opens a new one. */
   restart(): void
