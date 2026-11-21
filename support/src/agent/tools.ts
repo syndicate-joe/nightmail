@@ -31,7 +31,11 @@ export interface ToolHost {
   fileTicket(input: TicketInput): Promise<string>;
   /** Email only: freezes this email's one answer (sent after the turn, only to the verified sender). */
   reply(text: string): Promise<string>;
+  /** Keeps a note about this conversation's person for their later conversations (Nightmail picks the person and workspace). */
+  note(text: string): Promise<string>;
 }
+/** The longest note Nightmail keeps (NOTE_MAX_LENGTH in api/src/support-notes.ts). */
+export const NOTE_MAX = 1000;
 export const TICKET_TYPES = ['billing', 'bug', 'deliverability', 'account', 'abuse_report', 'privacy', 'legal', 'feature_request', 'other'] as const;
 export type TicketType = typeof TICKET_TYPES[number];
 export const TICKET_TOPICS = ['refund', 'billing_dispute', 'charge', 'credit', 'plan', 'account_closure', 'limit_increase', 'enforcement_review', 'access', 'security', 'legal', 'human_requested', 'guardrail', 'other'] as const;
@@ -178,6 +182,9 @@ export const TOOLS: ToolSpec[] = [
   { name: 'reply', description: 'Email only: your answer to this email, the only text the customer receives. Call it once, as your last step, with the whole email in plain text, from "Hi <first name>," to the sign-off. It goes to the sender only, in this thread, when your turn ends; a second call is refused.',
     params: { text: { type: 'string', description: 'The whole email in plain text, under 250 words, signed "Nightmail support (AI)"', max: 6000 } },
     label: fixed('Writing the reply…', 'Wrote the reply'), execute: (a, h) => h.reply(String(a.text ?? '')) },
+  { name: 'add_note', description: `Keep a short note about this customer for a later support conversation with them: a durable fact that would help next time, such as their setup, what was tried and what it showed, a preference, or something you or the ${productName} team promised. The customer never sees notes. Never put secrets, credentials, codes or keys in one, and never copy their messages or email content wholesale: write the fact in a sentence or two. At most one or two per conversation; in email, before you call reply.`,
+    params: { text: { type: 'string', description: `The note, under ${NOTE_MAX} characters, e.g. "Sends from news.acme.com through Cloudflare DNS; DKIM CNAMEs were proxied, fixed Nov 4."`, max: NOTE_MAX } },
+    label: fixed('Noting that for next time…', 'Noted that for next time'), execute: (a, h) => h.note(String(a.text ?? '')) },
 ];
 export const TOOL_NAMES = TOOLS.map(t => t.name);
 
@@ -186,12 +193,12 @@ export const TOOL_NAMES = TOOLS.map(t => t.name);
  * api/src/support-conversations.ts): offered only when a workspace in scope has one of those roles.
  */
 export const MANAGER_TOOLS: ReadonlySet<string> = new Set(['list_domains', 'domain_health', 'list_webhook_deliveries', 'get_billing', 'get_audit', 'api_errors', 'explain_request']);
-/** The tools that never read the account: a non-member's (with reply in email). */
+/** The tools a non-member has (with reply in email): none reads or writes anything about a person. */
 const GENERAL_TOOLS = new Set(['file_ticket', 'reply']);
 export type TurnMode = { channel: 'chat' | 'email'; mode: 'member' | 'non_member'; manager: boolean };
 /**
- * The tools one turn may call, by channel, mode and role: a member's account tools (the owner/admin ones only for a
- * manager), choose_workspace and reply in email only, and for a non-member only reply and file_ticket. OpenCode's session
+ * The tools one turn may call, by channel, mode and role: a member's account tools and add_note (the owner/admin ones
+ * only for a manager), choose_workspace and reply in email only, and for a non-member only reply and file_ticket. OpenCode's session
  * permissions offer exactly these; the plugin refuses any other call.
  */
 export function toolNames(turn: TurnMode): string[] {
