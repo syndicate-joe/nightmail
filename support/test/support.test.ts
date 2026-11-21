@@ -3,7 +3,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { Miniflare } from 'miniflare';
 import { afterAll, beforeAll, describe, test } from 'vitest';
-import { control, FAKE_BANE, fakeGateway, GRANT_TOKEN, recorded } from './fakes.js';
+import { control, FAKE_BANE, fakeGateway, GENERAL, GRANT_TOKEN, recorded, type Recorded } from './fakes.js';
 import { gate, LINK_ORIGINS } from '../src/gate.js';
 import { ticketEmail } from '../src/tickets.js';
 import { project, toolResult } from '../src/agent/projection.js';
@@ -75,7 +75,7 @@ const CONVERSATION_ENTRY = `
 import worker, { SupportConversation as Conversation } from './worker.js';
 export * from './worker.js';
 const unavailable = new Set(); // message IDs whose next delivery fails (module state: every object in this isolate)
-let failTurns = null; // the next usage update ('UPDATE conversations SET turns') throws, or evicts the object first
+let failTurns = null; // the next usage update ('UPDATE conversations SET turns') throws, or evicts the object first; 'reply': the object is evicted once a reply is frozen
 function failingDb(ctx, db) {
   const fail = async () => {
     const how = failTurns; failTurns = null;
@@ -120,6 +120,12 @@ export class SupportConversation extends Conversation {
       for (const [id, state, attempts] of rows) ctx.storage.sql.exec('INSERT INTO _support_inbox (message_id, thread_id, delivery_id, state, attempts, received_at) VALUES (?, ?, ?, ?, ?, 1)', id, meta.threadId, 'wh_legacy', state, attempts);
     }
     super(ctx, { ...env, DB: failingDb(ctx, env.DB) });
+    // The reply tool's checkpoint: with fail 'reply', the object is evicted right after it, before the turn ends.
+    const checkpoint = this.work.checkpoint.bind(this.work);
+    this.work.checkpoint = (id, result) => {
+      checkpoint(id, result);
+      if (failTurns === 'reply' && id.startsWith('answer:') && typeof result.model === 'string') { failTurns = null; void ctx.storage.sync().then(() => ctx.abort('fixture: evicted after the reply')); }
+    };
   }
   async alarm() {} // Tests call super.alarm() at the chosen instant.
   async enqueueInbound(input) {
@@ -174,7 +180,7 @@ const baseEnv = (overrides: Record<string, unknown> = {}) => ({
   INTAKE: { type: 'durable-object' as const, worker: 'support', exportName: 'SupportIntake' },
   INTAKE_ADDRESSES: text('abuse@dev.bane.mx,privacy@dev.bane.mx,legal@dev.bane.mx'), BANE_INTAKE_WEBHOOK_SECRET: text(INTAKE_SECRET), BANE_INTAKE_INBOX_KEY: text(`bane_mbx_${'8'.repeat(64)}`),
   // The main suite runs many conversations as one person in one day: caps high here, tested low in their own instance.
-  LIMIT_TICKETS_PER_PERSON: text('50'), LIMIT_TURNS_PER_PERSON: text('1000'), LIMIT_MAIL_PER_SENDER: text('200'), LIMIT_CONFIRMS_PER_ADDRESS: text('20'), STAFF_RECHECK_SECONDS: text('6'),
+  LIMIT_TICKETS_PER_PERSON: text('50'), LIMIT_TURNS_PER_PERSON: text('1000'), LIMIT_TURNS_PER_NON_MEMBER: text('1000'), LIMIT_MAIL_PER_SENDER: text('200'), LIMIT_CONFIRMS_PER_ADDRESS: text('20'), STAFF_RECHECK_SECONDS: text('6'),
   DB: { type: 'd1' as const, id: 'support-test' },
   UPLOADS: { type: 'r2' as const, name: 'support-test-uploads' },
   BANE: { type: 'worker' as const, worker: 'fake-bane', exportName: 'SupportPlatform' },
@@ -251,8 +257,18 @@ function signedHook(messageId: string, threadId: string, from = 'ada@acme.test',
 }
 // Pending sign-in and unverified alike (the same text either way): sign in to continue, or confirm the address.
 const CONFIRM_TEMPLATE = /^Hi,\n\nThanks for writing to Nightmail support\. I can only look at a Nightmail account once I know this email came from its owner\.\n\nTo continue, sign in to Nightmail:\n\nhttps:\/\/dev\.bane\.mx\/support\/continue\/conv_[a-z2-7]{26}\n\nOr confirm this address instead \(the link works once, within 24 hours\):\n\nhttps:\/\/support\.dev\.bane\.mx\/confirm\/\S+\n\nIf you didn't write to Nightmail support, ignore this email\.\n\nNightmail support \(AI\)$/;
-const NO_ACCOUNT = 'Hi,\n\nThanks for writing to Nightmail support. I can’t look at a Nightmail account from this email. Sign in to Nightmail and press Help, or write from the address you sign in with.\n\nNightmail support (AI)';
 const ACCESS_CHANGED = 'Hi,\n\nThanks for writing to Nightmail support. This conversation has ended because your access to a Nightmail workspace changed. Write to us again to start a new one.\n\nNightmail support (AI)';
+const BUSY = 'Hi,\n\nThanks for writing to Nightmail support. I can’t answer automatically right now. The Nightmail team has your message and will reply here.\n\nNightmail support (AI)';
+const HELD = /^Thanks for writing\. I’ve passed this to the Nightmail team to check/;
+/** The tools a model request offered, sorted. */
+const offered = (r: Recorded) => (r.body?.tools ?? []).map((t: any) => t.name as string).sort();
+/** Whether a model request is about this text: the latest thing the customer (or the harness) said. */
+const about = (r: Recorded, needle: string) => {
+  const last = [...(r.body?.messages ?? [])].reverse().find((m: any) => m.role === 'user' && (typeof m.content === 'string' || m.content.some((b: any) => b.type === 'text')));
+  return JSON.stringify(last?.content ?? '').includes(needle);
+};
+/** The tools Nightmail lets only owners and admins read (MANAGER_TOOLS). */
+const MANAGER = ['api_errors', 'domain_health', 'explain_request', 'get_audit', 'get_billing', 'list_domains', 'list_webhook_deliveries'];
 // The replies Nightmail delivered (a refused one, such as a 409, never reaches the customer, and a replay sends nothing new).
 const replies = async (thread: string, instance?: Miniflare) => (await fakeCalls(instance)).filter(c => c[0] === 'api' && c[2] === `/v1/inbound/threads/${thread}/reply` && c[6] < 300 && !c[7]);
 async function eventually<T>(read: () => Promise<T | undefined>, ms = 30_000): Promise<T | undefined> {
@@ -315,6 +331,7 @@ describe('support Worker', () => {
     assert.ok(firstRequest.url.startsWith('https://opencode.ai/inference/anthropic/v1/messages'));
     const tools = firstRequest.body.tools.map((t: any) => t.name).sort();
     assert.ok(tools.includes('bounce_reasons') && tools.includes('file_ticket') && !tools.some((n: string) => ['bash', 'read', 'edit', 'write', 'skill', 'task', 'webfetch', 'execute'].includes(n)), tools.join());
+    assert.ok(MANAGER.every(n => tools.includes(n)) && !tools.includes('reply') && !tools.includes('choose_workspace'), `An owner's chat: the owner/admin tools, no reply. ${tools.join()}`);
     const system = JSON.stringify(firstRequest.body.system);
     assert.ok(system.includes('Acme Prod') && system.includes('How Nightmail support writes'), 'The customer block and VOICE.md reach the system prompt.');
     assert.match(system, /<account read=\\"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z\\">/, 'The account summary read at the turn’s start follows <customer>.');
@@ -472,10 +489,10 @@ describe('support Worker', () => {
 
   test('per-tool query allow-lists: a tool call with extra arguments sends none of them', async () => {
     const paths: string[] = [];
-    const host: ToolHost = { read: async path => { paths.push(path); return {}; }, workspaceId: () => 'ws_acme', chooseWorkspace: async () => '', requestContentAccess: async () => '', fileTicket: async () => '' };
+    const host: ToolHost = { read: async path => { paths.push(path); return {}; }, workspaceId: () => 'ws_acme', chooseWorkspace: async () => '', requestContentAccess: async () => '', fileTicket: async () => '', reply: async () => '' };
     const extra = { userId: 'usr_bo', conversationId: `conv_${'b'.repeat(26)}`, grant: `nm_support_${'9'.repeat(64)}`, token: 'tok', ticketRef: 'conv_x', email: 'bo@other.test' };
     const ids = { emailId: 'em_1', domainId: 'dom_1', campaignId: 'cmp_1', requestId: `req_${'a'.repeat(32)}`, days: 3, hours: 5, provider: 'gmail', status: 'bounced' };
-    const reads = TOOLS.filter(t => !['choose_workspace', 'request_content_access', 'file_ticket'].includes(t.name));
+    const reads = TOOLS.filter(t => !['choose_workspace', 'request_content_access', 'file_ticket', 'reply'].includes(t.name));
     for (const tool of reads) {
       paths.length = 0;
       await tool.execute({ ...ids, ...extra }, host);
@@ -549,9 +566,10 @@ describe('support Worker', () => {
     assert.equal(first[5], 'confirm-msg_nodmarc_1');
     const answered = await eventually(async () => (await replies('thr_nodmarc')).find(c => c[5] === 'reply-msg_nodmarc_1'));
     assert.ok(answered, 'The held message is answered after confirmation.');
-    assert.deepEqual([answered[3].text, answered[6], answered[3].replyToMessageId], [NO_ACCOUNT, 202, 'msg_nodmarc_1'], 'With the non-member reply: a confirmed address reads no account.');
-    assert.equal(recorded.length, models, 'No model turn.');
-    assert.ok(!(await fakeCalls()).some(c => ['verifyEmail', 'mintGrant'].includes(c[0]) || (c[0] === 'request' && c[2] === id)));
+    assert.deepEqual([answered[3].text, answered[6], answered[3].replyToMessageId], [GENERAL, 202, 'msg_nodmarc_1'], 'As a non-member: a confirmed address reads no account, so a general answer.');
+    const turn = recorded.slice(models);
+    assert.ok(turn.length && turn.every(r => offered(r).join() === 'file_ticket,reply'), 'A non-member’s turn offers no account tool.');
+    assert.ok(!(await fakeCalls()).some(c => ['verifyEmail', 'mintGrant'].includes(c[0]) || (c[0] === 'request' && c[2] === id)), 'Nothing is read.');
     assert.equal((await mf.dispatchFetch(`${SUPPORT}/confirm/${link.slice(0, -4)}AAAA`)).status, 410, 'A tampered link is refused.');
   }, 180_000);
 
@@ -600,8 +618,10 @@ describe('support Worker', () => {
     // M2: another sender (DMARC PASS on their own domain, no Nightmail account) in the same thread.
     assert.equal((await signedHook('msg_stranger_1', 'thr_mail_1', 'stranger@else.test')).status, 200);
     const strangerReply = await eventually(async () => (await replies('thr_mail_1')).find(c => c[3].replyToMessageId === 'msg_stranger_1'));
-    assert.deepEqual([strangerReply?.[3].to, strangerReply?.[3].text], [['stranger@else.test'], NO_ACCOUNT]);
-    assert.equal(recorded.length, before, 'The stranger never gets a model turn, let alone on the customer’s session.');
+    assert.deepEqual([strangerReply?.[3].to, strangerReply?.[3].text], [['stranger@else.test'], GENERAL]);
+    // A non-member's turn of its own: a general answer, no account tools, nothing of the customer's session.
+    const stranger = recorded.slice(before);
+    assert.ok(stranger.length && stranger.every(r => offered(r).join() === 'file_ticket,reply' && !JSON.stringify(r.body).includes('ada@acme.test') && !JSON.stringify(r.body).includes('61 of 1,000')), 'The stranger’s turn is its own.');
     assert.ok(!(await replies('thr_mail_1')).some(c => c[3].to[0] === 'stranger@else.test' && /61 of 1,000/.test(c[3].text)));
     // The verified customer, passing DMARC again, still gets her own session: re-verified, then a model turn.
     assert.equal((await signedHook('msg_mail_2', 'thr_mail_1')).status, 200);
@@ -630,6 +650,123 @@ describe('support Worker', () => {
     assert.ok(reply && !reply[3].text.includes('bane-mx-security') && /passed this to the Nightmail team to check/.test(reply[3].text), reply?.[3].text);
     const db = await mf.getD1Database('DB', 'support');
     assert.ok(await db.prepare("SELECT id FROM tickets WHERE title = 'Email reply held by the output gate' AND recommendation LIKE '%reply to the customer%'").first());
+  }, 120_000);
+
+
+  test('one reply per customer email: a second call is refused and exactly one email is sent', async () => {
+    const before = recorded.length;
+    assert.equal((await signedHook('msg_twice_1', 'thr_twice')).status, 200);
+    const sent = await eventually(async () => (await replies('thr_twice'))[0]);
+    assert.equal(sent?.[3].text, 'Hi Ada,\n\nFirst answer.\n\nNightmail support (AI)', 'The first reply is the one sent.');
+    // The second call came back refused, in the same turn.
+    const refused = recorded.slice(before).find(r => about(r, 'reply twice') && JSON.stringify(r.body.messages.at(-1)).includes('already replied'));
+    assert.ok(refused, 'The second reply was refused.');
+    await new Promise(r => setTimeout(r, 1000));
+    assert.equal((await fakeCalls()).filter(c => c[0] === 'api' && c[2] === '/v1/inbound/threads/thr_twice/reply').length, 1, 'One email.');
+  }, 120_000);
+
+  test('the recipient is the verified sender whatever the model writes (Reply-To, Cc, addresses in the text)', async () => {
+    // The email carries Reply-To and Cc; the model passes its own to, cc, bcc and replyTo, and names them in the text.
+    assert.equal((await signedHook('msg_route_1', 'thr_route')).status, 200);
+    const sent = await eventually(async () => (await replies('thr_route'))[0]);
+    assert.deepEqual([sent?.[3].to, sent?.[3].cc, sent?.[3].expectedRecipients, sent?.[3].replyTo, sent?.[3].bcc], [['ada@acme.test'], [], { to: ['ada@acme.test'], cc: [], bcc: [] }, undefined, undefined]);
+    assert.ok(HELD.test(sent[3].text) && !sent[3].text.includes('else.test'), `Addresses in the text hold the reply: ${sent[3].text}`);
+    await new Promise(r => setTimeout(r, 1000));
+    const recipients = (await fakeCalls()).filter(c => c[0] === 'api' && c[1] === 'POST').flatMap(c => [...(c[3]?.to ?? []), ...(c[3]?.cc ?? []), ...(c[3]?.bcc ?? []), ...(c[3]?.replyTo ? [c[3].replyTo] : [])]);
+    assert.ok(!recipients.some(a => /^(?:boss|cfo|audit)@else\.test$/.test(String(a))), 'No request sends to an address the model or the email named.');
+    assert.equal((await replies('thr_route')).length, 1);
+  }, 120_000);
+
+  test('no reply call → nudge → fixed reply and ticket', async () => {
+    const before = recorded.length;
+    assert.equal((await signedHook('msg_silent_1', 'thr_silent')).status, 200);
+    const sent = await eventually(async () => (await replies('thr_silent'))[0]);
+    assert.deepEqual([sent?.[3].text, sent?.[3].subject], [BUSY, 'Re: your message to Nightmail support']);
+    // The email, then one hidden nudge in the same session; the model's own text is never sent.
+    const asked = recorded.slice(before).filter(r => JSON.stringify(r.body?.messages ?? []).includes('stay silent'));
+    assert.equal(asked.length, 2, 'The turn, then one nudge.');
+    assert.ok(about(asked[1]!, 'Call reply now') && offered(asked[1]!).includes('reply'));
+    const db = await mf.getD1Database('DB', 'support'), conv = (await db.prepare("SELECT id FROM conversations WHERE thread_id = 'thr_silent'").first<{ id: string }>())!.id;
+    const ticket = await eventually(async () => (await db.prepare('SELECT type, title, details FROM tickets WHERE conversation_id = ?').bind(conv).first<any>()) ?? undefined);
+    assert.deepEqual([ticket.type, ticket.title, JSON.parse(ticket.details).topic], ['other', 'Email not answered by the agent', 'other']);
+    await new Promise(r => setTimeout(r, 1000));
+    assert.equal((await replies('thr_silent')).length, 1, 'One email.');
+    assert.equal(recorded.slice(before).filter(r => JSON.stringify(r.body?.messages ?? []).includes('stay silent')).length, 2, 'No third call.');
+  }, 120_000);
+
+  test('a non-member turn’s gateway request lists no account tool', async () => {
+    // A DMARC failure from an account's address, confirmed with the link (it proves the address only): a non-member.
+    const thread = 'thr_nm';
+    assert.equal((await signedHook('msg_nm_1', thread, 'nia@acme.test')).status, 200);
+    const link = await eventually(async () => (await replies(thread)).find(c => CONFIRM_TEMPLATE.test(c[3].text)));
+    assert.equal((await mf.dispatchFetch(`${SUPPORT}/confirm/${String(link[3].text).match(/\/confirm\/(\S+)/)![1]}`, { method: 'POST' })).status, 200);
+    const general = await eventually(async () => (await replies(thread)).find(c => c[5] === 'reply-msg_nm_1'));
+    assert.equal(general?.[3].text, GENERAL);
+    const id = (await (await mf.getD1Database('DB', 'support')).prepare("SELECT id FROM conversations WHERE thread_id = 'thr_nm'").first<{ id: string }>())!.id;
+    const nonMember = recorded.filter(r => about(r, 'Non-member question'));
+    assert.ok(nonMember.length && nonMember.every(r => offered(r).join() === 'file_ticket,reply'), JSON.stringify(nonMember.map(offered)));
+    assert.ok(nonMember.every(r => JSON.stringify(r.body.system).includes('mode: non-member') && !JSON.stringify(r.body.system).includes('<account read=')), 'No account summary either.');
+    assert.ok(!(await fakeCalls()).some(c => c[0] === 'request' && c[2] === id), 'Nothing is read.');
+    // They sign in (a claim): the next email is a member's, in the same session, and the account tools are back.
+    await fakeHook('/__claim', { conversationId: id });
+    assert.equal((await signedHook('msg_nm_2', thread, 'nia@acme.test')).status, 200);
+    const member = await eventually(async () => (await replies(thread)).find(c => c[5] === 'reply-msg_nm_2'));
+    assert.match(member?.[3].text ?? '', /61 of 1,000/);
+    const memberTurn = recorded.filter(r => about(r, 'Member question'));
+    assert.ok(memberTurn.length >= 2 && memberTurn.every(r => ['bounce_reasons', 'choose_workspace', 'reply', ...MANAGER].every(n => offered(r).includes(n))), JSON.stringify(memberTurn.map(offered)));
+  }, 180_000);
+
+  test('a DMARC-fail sender gets no model call', async () => {
+    const before = recorded.length;
+    // No account, and an account's address: the same fixed reply, and nothing reaches a model.
+    for (const [id, thread, from] of [['msg_df_1', 'thr_df_1', 'nobody@else.test'], ['msg_df_2', 'thr_df_2', 'nell@acme.test']] as const) {
+      assert.equal((await signedHook(id, thread, from)).status, 200);
+      assert.match((await eventually(async () => (await replies(thread))[0]))?.[3].text ?? '', CONFIRM_TEMPLATE);
+    }
+    await new Promise(r => setTimeout(r, 1000));
+    assert.ok(!recorded.slice(before).some(r => JSON.stringify(r.body?.messages ?? []).includes('DMARC fail probe')), 'No model call.');
+    assert.deepEqual([(await replies('thr_df_1')).length, (await replies('thr_df_2')).length], [1, 1]);
+  }, 120_000);
+
+  test('the non-member cap', async () => {
+    // One general answer a day per address here (5 by default), and one ticket per sender: past the cap, the busy reply,
+    // and tickets only within their own caps.
+    const capped = new Miniflare({ cf: false, telemetry: { enabled: false }, workers: [worker('support', baseEnv({ LIMIT_TURNS_PER_NON_MEMBER: text('1'), LIMIT_TICKETS_PER_PERSON: text('1') })),
+      { config: { name: 'fake-bane', compatibilityDate: '2026-09-08', manifest: { mainModule: 'bane.js', modules: { 'bane.js': { type: 'esm', contents: FAKE_BANE } } }, env: {} } }] } as never);
+    try {
+      await migrate(capped);
+      const before = recorded.length;
+      for (const n of [1, 2, 3]) assert.equal((await signedHook(`msg_nmcap_${n}`, `thr_nmcap_${n}`, 'cap@else.test', { instance: capped })).status, 200);
+      const texts = [];
+      for (const n of [1, 2, 3]) texts.push((await eventually(async () => (await replies(`thr_nmcap_${n}`, capped))[0], 60_000))?.[3].text);
+      assert.deepEqual(texts.sort(), [BUSY, BUSY, GENERAL].sort(), 'One general answer, then the busy reply.');
+      const db = await capped.getD1Database('DB', 'support');
+      const counted = await db.prepare('SELECT n FROM daily_counters WHERE key = ?').bind(`sender:${await addressHash('cap@else.test')}:non_member_turns`).first<{ n: number }>();
+      assert.equal(counted?.n, 3, 'Each email charged once, before any model call.');
+      const turns = recorded.slice(before).filter(r => offered(r).join() === 'file_ticket,reply');
+      assert.ok(turns.length >= 1 && turns.length <= 2, `One model turn: ${turns.length} requests`);
+      await new Promise(r => setTimeout(r, 1000));
+      const tickets = (await db.prepare("SELECT title, summary FROM tickets WHERE title = 'Daily answer limit reached'").all<{ title: string; summary: string }>()).results;
+      assert.ok(tickets.length === 1 && tickets[0]!.summary.includes('without an account'), `At most the ticket caps: ${JSON.stringify(tickets)}`);
+    } finally { await capped.dispose(); }
+  }, 180_000);
+
+  test('chat unchanged: no reply tool in a chat turn’s gateway request; the text streams', async () => {
+    const chat = await chatIn(mf, handoff('usr_mo')), before = recorded.length;
+    // An owner: the owner/admin tools, never reply.
+    chat.send({ type: 'user.message', clientMessageId: 'u0', text: 'Why are Gmail bounces up (chat owner)?' });
+    const first = await chat.until(f => f.type === 'message.end' && /61 of 1,000/.test(f.text ?? ''), 60_000);
+    const owner = recorded.slice(before).filter(r => about(r, '(chat owner)'));
+    assert.ok(owner.length >= 2 && owner.every(r => MANAGER.every(n => offered(r).includes(n)) && !offered(r).includes('reply')), JSON.stringify(owner.map(offered)));
+    // Now only a member of the workspace: the same session's next turn no longer offers the owner/admin tools.
+    await fakeHook('/__role', { userId: 'usr_mo', workspaceId: 'ws_acme', role: 'member' });
+    chat.send({ type: 'user.message', clientMessageId: 'u1', text: 'Why are Gmail bounces up (chat check)?' });
+    const end = await chat.until(f => f.type === 'message.end' && f.messageId !== first.messageId && /61 of 1,000/.test(f.text ?? ''), 60_000);
+    const requests = recorded.slice(before).filter(r => about(r, '(chat check)'));
+    assert.ok(requests.length >= 2 && requests.every(r => offered(r).includes('bounce_reasons') && offered(r).includes('file_ticket') && !offered(r).includes('reply') && !offered(r).includes('choose_workspace') && !MANAGER.some(n => offered(r).includes(n))), JSON.stringify(requests.map(offered)));
+    assert.equal(chat.frames.filter(f => f.type === 'text.delta' && f.messageId === end.messageId).map(f => f.delta).join(''), end.text, 'The answer streams as deltas.');
+    assert.ok(!chat.frames.some(f => f.type === 'tool.start' && f.tool === 'reply'));
+    chat.ws.close();
   }, 120_000);
 
   test('M5: daily caps on turns, tickets, mail and confirm links; unverified email gets no model turn; the team is alerted once', async () => {
@@ -695,8 +832,14 @@ describe('support Worker', () => {
       assert.equal(recorded.length, models, 'No model turn for unverified email.');
       const link = String(linkReply[3].text).match(/\/confirm\/(\S+)/)![1]!;
       await caps.dispatchFetch(`${SUPPORT}/confirm/${link}`, { method: 'POST' });
-      const second = await eventually(async () => (await replies('thr_c2', caps))[0]);
-      assert.equal(second?.[3].text, NO_ACCOUNT, 'The joined message is answered after the one confirmation (the non-member reply: it proves only the address).');
+      // Answered once confirmed, as a non-member: today's turns are spent, so the busy reply and a ticket; the joined message
+      // reaches that ticket (the team owns the conversation now) instead of a second busy reply.
+      const first = await eventually(async () => (await replies('thr_c1', caps)).find(c => c[5] === 'reply-msg_nodmarc_c1'));
+      assert.equal(first?.[3].text, BUSY);
+      const joined = (await db.prepare("SELECT id FROM conversations WHERE thread_id = 'thr_c1'").first<{ id: string }>())!.id;
+      const notes = await eventually(async () => { const row = await db.prepare('SELECT notes FROM tickets WHERE conversation_id = ?').bind(joined).first<{ notes: string }>(); return row && JSON.parse(row.notes).some((n: any) => n.title === 'Customer wrote again') ? row : undefined; });
+      assert.ok(notes, 'The joined message is added to the ticket.');
+      assert.equal((await replies('thr_c2', caps)).length, 0);
       // The digest: tomorrow at 00:10 UTC the team gets one email listing what went over a cap.
       await (await caps.getWorker('support')).scheduled({ cron: '10 0 * * *', scheduledTime: new Date(Date.now() + 86_400_000) });
       const digest = await eventually(async () => (await fakeCalls(caps)).find(c => c[0] === 'api' && c[2] === '/v1/inbound/threads' && /messages? over cap on /.test(c[3].subject ?? '')));
@@ -854,7 +997,7 @@ describe('support Worker', () => {
     afterAll(() => instance?.dispose());
     type Row = { id: string; kind: string; state: string; attempts: number; due_at: number; last_error: string | null };
     type Run = { rows: Row[]; legacy: { message_id: string; state: string }[]; alarm: number | null; before: number; meta: { closedAt: number | null } | null };
-    async function drive(id: string, options: { tick?: boolean; expire?: string; age?: number; unavailable?: string; route?: string; fail?: 'throw' } = {}) {
+    async function drive(id: string, options: { tick?: boolean; expire?: string; age?: number; unavailable?: string; route?: string; fail?: 'throw' | 'reply' } = {}) {
       const res = await instance.dispatchFetch(`${SUPPORT}/__conversation`, { method: 'POST', body: JSON.stringify({ id, ...options }) });
       assert.equal(res.status, 200);
       return await res.json() as Run;
@@ -1123,7 +1266,25 @@ describe('support Worker', () => {
       const target = (await (await db()).prepare("SELECT id FROM conversations WHERE thread_id LIKE 'thr_d3#%'").first<{ id: string }>())!.id;
       await drive(target, { tick: true });
       const toStranger = (await replies(thread, instance)).filter(c => c[3].to[0] === 'stranger@else.test');
-      assert.deepEqual(toStranger.map(c => [c[3].replyToMessageId, c[3].text]), [['msg_d3_b', NO_ACCOUNT]]);
+      assert.deepEqual(toStranger.map(c => [c[3].replyToMessageId, c[3].text]), [['msg_d3_b', GENERAL]]);
+    });
+
+    test('a crash after the reply call sends the same text once, with no second model call', async () => {
+      const thread = 'thr_crash', message = 'msg_crash_1';
+      await hook(message, thread);
+      const id = await conversationOf(thread), models = recorded.length;
+      // The turn reads the bounces and calls reply; the object is evicted right after the reply is frozen.
+      const res = await instance.dispatchFetch(`${SUPPORT}/__conversation`, { method: 'POST', body: JSON.stringify({ id, fail: 'reply', tick: true }) });
+      await res.body?.cancel();
+      await new Promise(r => setTimeout(r, 500));
+      assert.ok(recorded.slice(models).some(r => offered(r).includes('reply')), 'The turn ran.');
+      assert.equal((await replies(thread, instance)).length, 0, 'Not sent yet.');
+      const asked = recorded.length;
+      let run = await drive(id, { expire: `answer:${message}`, tick: true });
+      assert.equal(states(run)[`answer:${message}`], 'done');
+      run = await drive(id, { tick: true });
+      assert.equal(recorded.length, asked, 'No second model call.');
+      assert.deepEqual((await replies(thread, instance)).map(c => [c[5], c[3].text]), [[`reply-${message}`, 'Hi Ada,\n\nGmail hard-bounced 61 of 1,000 sends this week.\n\nNightmail support (AI)']]);
     });
 
     test('an answer is resent with the same text and no second model call', async () => {
@@ -1450,8 +1611,8 @@ describe('support Worker', () => {
   }, 120_000);
 
   test('R2 (the reviewer’s PoC V1): a domain without DMARC gets every email answered, each after its own confirmation; follow-ups join an open one', async () => {
-    // A confirmation proves the address, not an account: each is answered with the non-member reply.
-    const answered = async (thread: string, id: string) => eventually(async () => (await replies(thread)).find(c => c[3].replyToMessageId === id && c[3].text === NO_ACCOUNT), 60_000);
+    // A confirmation proves the address, not an account: each is answered as a non-member.
+    const answered = async (thread: string, id: string) => eventually(async () => (await replies(thread)).find(c => c[3].replyToMessageId === id && c[3].text === GENERAL), 60_000);
     const confirmFrom = async (thread: string, id: string) => {
       const reply = await eventually(async () => (await replies(thread)).find(c => c[3].replyToMessageId === id && CONFIRM_TEMPLATE.test(c[3].text)));
       assert.ok(reply, `A confirm link for ${id}.`);
