@@ -48,6 +48,17 @@ const inScope = c => memberships(c.userId).filter(w => !c.workspaceId || w.id ==
 // back while untagged or while they still belong to that workspace.
 const notes = new Map(); // userId → [note]
 let noteIds = 0;
+// Support actions (api/src/support-actions.ts): proposed per conversation for a target in its scope (a target ID's last
+// segment names its workspace: whd_1_acme is in ws_acme) where the person is an owner or admin, at most 3 open, worded by
+// Nightmail with a url on its own origin. Nothing the Worker sends decides one: only the test hook (the person's Confirm).
+const ACTION_FIELDS = { retry_webhook_delivery: [['webhookId', 'deliveryId'], []], test_webhook: [['webhookId'], []], retry_inbound_delivery: [['webhookId', 'deliveryId'], []],
+  test_inbound_webhook: [['webhookId'], []], redeliver_message: [['messageId'], ['webhookId']], pause_campaign: [['campaignId'], []] };
+const actions = new Map();
+let actionIds = 0, actionOrigin = 'https://dev.bane.mx';
+const targetWorkspace = id => 'ws_' + String(id).split('_').pop();
+const actionView = a => ({ id: a.id, kind: a.kind, status: a.status, summary: a.summary, parts: { template: a.summary, labels: {} }, workspaceId: a.workspaceId, target: a.target,
+  url: a.url, result: a.result, error: a.error, createdAt: a.createdAt, expiresAt: a.expiresAt, resolvedAt: a.resolvedAt });
+const managed = w => w.role === 'owner' || w.role === 'admin';
 function scopeOf(c) {
   const all = memberships(c.userId), workspace = c.workspaceId ? all.find(w => w.id === c.workspaceId) ?? null : null;
   return { conversation: { id: c.id, channel: c.channel, mode: c.mode, verification: c.verification }, user: person(c.userId),
@@ -132,6 +143,36 @@ export class SupportPlatform extends WorkerEntrypoint {
       const note = { id: 'snt_' + String(++noteIds).padStart(16, '0'), text, author: 'agent', workspaceId: c.workspaceId, conversationId: c.id, createdAt: new Date().toISOString() };
       notes.set(c.userId, [...mine, note].slice(-50));
       return ok(note, 201);
+    }
+    if (url.pathname === '/v1/support/actions' && method === 'POST') {
+      const [required, optional] = ACTION_FIELDS[body?.kind] ?? [null, []], keys = Object.keys(body ?? {}).filter(k => k !== 'kind').sort();
+      if (!required || keys.some(k => !required.includes(k) && !optional.includes(k)) || required.some(k => !keys.includes(k)) || keys.some(k => !/^[A-Za-z0-9_-]{1,120}$/.test(String(body[k])))) return refuse(422, 'VALIDATION_FAILED');
+      const target = Object.fromEntries(keys.map(k => [k, body[k]])), homes = [...new Set(keys.map(k => targetWorkspace(body[k])))];
+      const workspace = homes.length === 1 ? inScope(c).find(w => w.id === homes[0]) : null;
+      if (!workspace) return refuse(404, 'NOT_FOUND');
+      if (!managed(workspace)) return refuse(403, 'PERMISSION_DENIED');
+      const mine = [...actions.values()].filter(a => a.conversationId === c.id && a.status === 'proposed');
+      const open = mine.find(a => a.kind === body.kind && JSON.stringify(a.target) === JSON.stringify(target));
+      if (open) return ok(actionView(open));
+      if (mine.length >= 3) return refuse(409, 'SUPPORT_ACTIONS_OPEN');
+      const id = 'sac_' + (++actionIds).toString(16).padStart(32, '0'), now = new Date();
+      const a = { id, conversationId: c.id, kind: body.kind, target, workspaceId: workspace.id, status: 'proposed', result: null, error: null, url: actionOrigin + '/support/actions/' + id,
+        summary: 'Nightmail: ' + body.kind + ' ' + keys.map(k => body[k]).join(' ') + ', in the workspace ' + JSON.stringify(workspace.name) + '.',
+        createdAt: now.toISOString(), expiresAt: new Date(now.getTime() + 86400000).toISOString(), resolvedAt: null };
+      actions.set(id, a);
+      return ok(actionView(a), 201);
+    }
+    const proposal = url.pathname.match(/^\\/v1\\/support\\/actions\\/(sac_[0-9a-f]{32})$/);
+    if (proposal && method === 'GET') {
+      const a = actions.get(proposal[1]);
+      return a && a.conversationId === c.id && inScope(c).some(w => w.id === a.workspaceId) ? ok(actionView(a)) : refuse(404, 'NOT_FOUND');
+    }
+    const recheck = url.pathname.match(/^\\/v1\\/support\\/domains\\/([A-Za-z0-9_-]{1,120})\\/verify$/);
+    if (recheck && method === 'POST') {
+      const workspace = inScope(c).find(w => w.id === targetWorkspace(recheck[1]));
+      if (!workspace) return refuse(404, 'NOT_FOUND');
+      if (!managed(workspace)) return refuse(403, 'PERMISSION_DENIED');
+      return ok({ id: recheck[1], workspaceId: workspace.id, name: 'news.' + workspace.id.slice(3) + '.test', verificationStatus: 'pending', verified: false, dkimStatus: 'pending', sending: 'pending', receiving: 'off', mailFromStatus: null, recheckQueued: true });
     }
     if (method !== 'GET') return refuse(403, 'SUPPORT_READ_ONLY');
     const filter = url.searchParams.get('workspaceId'), scope = inScope(c);
@@ -238,6 +279,16 @@ export default {
     if (url.pathname === '/__role') { const { userId, workspaceId, role } = await request.json(); join(userId, workspaceId); members.get(userId).set(workspaceId, role); return new Response(null, { status: 204 }); }
     if (url.pathname === '/__remove') { const { userId, workspaceId } = await request.json(); members.get(userId)?.delete(workspaceId); members.get(userId)?.set('!' + workspaceId, 'gone'); return new Response(null, { status: 204 }); }
     if (url.pathname === '/__content') { const c = conversations.get((await request.json()).conversationId); c.content = c.workspaceId; return new Response(null, { status: 204 }); }
+    // Support actions: read them all; the person decides one (as their signed-in Confirm or Not now would); the origin of
+    // the url Nightmail answers with.
+    if (url.pathname === '/__actions') {
+      if (request.method === 'GET') return Response.json([...actions.values()]);
+      const { id, status, result, error, origin } = await request.json();
+      if (origin) actionOrigin = origin;
+      const a = id ? actions.get(id) : null;
+      if (a) Object.assign(a, { status, result: result ?? null, error: error ?? null, resolvedAt: new Date().toISOString() });
+      return new Response(null, { status: 204 });
+    }
     if (url.pathname === '/__conversation') { const c = conversations.get(url.searchParams.get('id')); return Response.json(c ? { ...c, read: [...c.read] } : null); }
     // An outage refuses the request; a lost one (lost: true) carries it out, then the answer never arrives (the Worker
     // sees the error status, as when a connection drops after Nightmail committed).
@@ -305,6 +356,13 @@ const MESSAGES = {
   msg_nm_2: ['thr_nm', 'nia@acme.test', 'PASS', null, 'Bounces again', 'Member question: why are Gmail bounces up?'],
   msg_df_1: ['thr_df_1', 'nobody@else.test', 'FAIL', null, 'Probe', 'DMARC fail probe one'], msg_df_2: ['thr_df_2', 'nell@acme.test', 'FAIL', null, 'Probe', 'DMARC fail probe two'],
   msg_nmcap_1: ['thr_nmcap_1', 'cap@else.test'], msg_nmcap_2: ['thr_nmcap_2', 'cap@else.test'], msg_nmcap_3: ['thr_nmcap_3', 'cap@else.test'],
+  // Proposed changes: an email that proposes a retry and the next one after the person decided it; a member who moves
+  // to a workspace where they are only a member, mid-turn.
+  msg_action_1: ['thr_action', null, 'PASS', null, 'Webhook', 'Please retry my webhook delivery whd_1_acme.'],
+
+  msg_action_b1: ['thr_action_b', null, 'PASS', null, 'Webhook', 'Please retry my webhook delivery whd_1_acme.'], msg_action_b2: ['thr_action_b', null, 'PASS', null, 'Re: Webhook', 'I confirmed the change. Did it work?'],
+  msg_action_b3: ['thr_action_b', null, 'PASS', null, 'Re: Webhook', 'Thanks. Anything else?'],
+  msg_switch_1: ['thr_switch', 'mona@acme.test', 'PASS', null, 'Other workspace', 'Switch workspaces and retry the failed delivery in Other.'],
 };
 function message(id) {
   const [threadId = 'thr_other', from = 'ada@acme.test', dmarc = 'PASS', to = 'support@dev.bane.mx', subject = 'Bounces from Gmail?', body = 'Why are Gmail bounces up this week?'] = (MESSAGES[id] ?? []).map(v => v ?? undefined);
@@ -406,6 +464,31 @@ export async function fakeGateway(request: Request): Promise<Response> {
   // A fact to keep: add_note with what follows "remember this:", then a short answer.
   const remember = said.match(/remember this: ([\s\S]*?)(?:<\/untrusted>|$)/);
   if (remember) return answered ? say(body, ['Noted.']) : toolUse('toolu_n', 'add_note', { text: remember[1]!.trim() });
+  // Proposed changes. A member's turn isn't offered them: the model forces the call anyway.
+  const proposing = offered(body).has('propose_action');
+  if (said.includes('Switch workspaces and retry')) {
+    if (!used.includes('choose_workspace')) return toolUse('toolu_sw1', 'choose_workspace', { workspaceId: 'ws_other' });
+    if (!used.includes('propose_action')) return toolUse('toolu_sw2', 'propose_action', { kind: 'retry_webhook_delivery', webhookId: 'wh_other', deliveryId: 'whd_1_other' });
+    return say(body, ['Hi Mona,\n\nAn owner or admin of Other can retry that delivery from the dashboard.\n\nNightmail support (AI)']);
+  }
+  if (said.includes('retry my webhook delivery') || said.includes('Yes, do it')) {
+    // Extra arguments (other kinds' IDs, a user, a conversation) never reach Nightmail.
+    if (!used.includes('propose_action')) return toolUse(`toolu_p${body?.messages?.length ?? 0}`, 'propose_action', { kind: 'retry_webhook_delivery', webhookId: 'wh_acme', deliveryId: 'whd_1_acme', campaignId: 'cmp_x_acme', userId: 'usr_bo', conversationId: 'conv_' + 'b'.repeat(26) });
+    if (!proposing) return say(body, ['Only an owner or admin of the workspace can retry it, from the dashboard.']);
+    if (said.includes('Yes, do it')) return say(body, ['It runs once you press Confirm on the card.']);
+    return say(body, [offered(body).has('reply') ? 'Hi Ada,\n\nI’ve proposed retrying that failed delivery. Nothing changes until you confirm it.\n\nNightmail support (AI)' : 'I’ve proposed retrying that delivery. It runs once you press Confirm.']);
+  }
+  if (said.includes('propose four retries')) {
+    const n = used.filter(name => name === 'propose_action').length;
+    if (n < 4) return toolUse(`toolu_p4_${n}`, 'propose_action', { kind: 'retry_webhook_delivery', webhookId: 'wh_acme', deliveryId: `whd_${n + 1}_acme` });
+    return say(body, ['I’ve proposed three of them; the fourth has to wait.']);
+  }
+  if (said.includes('recheck my')) {
+    if (!used.includes('recheck_domain')) return toolUse(`toolu_dns${body?.messages?.length ?? 0}`, 'recheck_domain', { domainId: said.includes('other domain') ? 'dom_ws_other' : 'dom_ws_acme' });
+    return say(body, [offered(body).has('recheck_domain') ? 'I’ve asked Nightmail to re-check your DNS now.' : 'Only an owner or admin can re-check it.']);
+  }
+  if (said.includes('A change you proposed was decided')) return say(body, ['The retry ran.']);
+  if (said.includes('A support email arrived') && said.includes('Did it work')) return say(body, ['Hi Ada,\n\nYes: the retry ran.\n\nNightmail support (AI)']);
   if (said.includes('A support email arrived') && said.includes('reply twice')) {
     const n = used.filter(name => name === 'reply').length;
     if (n < 2) return toolUse(`toolu_twice_${n}`, 'reply', { text: `Hi Ada,\n\n${n ? 'Second' : 'First'} answer.\n\nNightmail support (AI)` });
