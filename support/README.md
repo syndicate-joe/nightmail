@@ -27,7 +27,7 @@ screenshots ─ POST /c/<conv>/attachments (chat) or email image attachments ─
             ─ shown to the model as images ─ linked from tickets (7-day signed links)
 ```
 
-- **Nightmail access** is a service binding to Nightmail's `SupportPlatform` entrypoint (`api/src/support-platform.ts`), with no token. It can verify a handoff, register and close a conversation, and make `/v1/support/*` requests stamped with a conversation (`request(conversationId, …)`): Nightmail derives the person from the conversation it registered, on every request, so access never expires mid-conversation and ends when they leave a workspace. The DO takes the conversation ID only from its own storage, and checks it is the object named for it; no tool argument, model output, frame or header can name a person, conversation or token. Each turn starts with `GET /v1/support/scope` (`<customer>`) and, for a member with a workspace in scope, `GET /v1/support/context` (`<account>`, kept 5 minutes). A conversation opened before this kept a grant in `_support_grant` and reads through it until it lapses.
+- **Nightmail access** is a service binding to Nightmail's `SupportPlatform` entrypoint (`api/src/support-platform.ts`), with no token. It can verify a handoff, register and close a conversation, and make `/v1/support/*` requests stamped with a conversation (`request(conversationId, …)`): Nightmail derives the person from the conversation it registered, on every request, so access never expires mid-conversation and ends when they leave a workspace. The DO takes the conversation ID only from its own storage, and checks it is the object named for it; no tool argument, model output, frame or header can name a person, conversation or token. Each member turn starts with `GET /v1/support/scope` (`<customer>`) and, with a workspace in scope, `GET /v1/support/context` (`<account>`, kept 5 minutes); a non-member's turn reads nothing. A conversation opened before this kept a grant in `_support_grant` and reads through it until it lapses.
 - **Email and tickets** go through Nightmail's public API as a normal customer would: an API key limited to the support address (`BANE_SUPPORT_INBOX_KEY`) over the `BANE_API` binding.
 - **The model** is pinned to Claude Opus 5.5 at medium effort, through Console's inference gateway (`GATEWAY_URL`, key `CONSOLE_GATEWAY_KEY`). It's pinned in the config, the agent, the session and a provider policy. A fetch guard also refuses any other model or effort. Nothing falls back. A conversation whose session began under an earlier pin is switched to the current one before its next turn. The key may only use the models Console's Controls allow for it (Anomaly's workspace, policy "Bane Support"): a model it isn't allowed answers `403 Model access is disabled`. The same fetch caches the tools and the system prompt for an hour (`cache_control.ttl`), so a chat opened after a quiet spell doesn't prefill them again.
 - **Opening a chat** costs no model call. The panel shows its own first line ("Hey, what's up? How can we help?") and takes messages at once. On a new page that line is all it shows: an earlier conversation opens only from **Continue last conversation** in its menu; `/chat/start` returns once Nightmail registered the conversation, and OpenCode boots in the Durable Object in the background, ready for the first message. Our tables are named `_support_*` because OpenCode bootstraps its schema only into a database whose other tables start with `_`; a conversation from before is renamed on its next wake.
@@ -40,7 +40,7 @@ So the agent loop, history, streaming, retries and eviction recovery are OpenCod
 
 - one `support` agent (system prompt = `system.md` + `VOICE.md`, 25 steps);
 - our tools as a Promise plugin (`src/agent/opencode.ts`, `src/agent/tools.ts`), native rather than Code Mode;
-- session permissions that deny `*` and allow only our tools. The agent-level list alone leaks the built-in `skill` tool;
+- session permissions that deny `*` and allow only this turn's tools (`toolNames` in `tools.ts`: by channel, mode and role), updated on the session when the set changes. The agent-level list alone leaks the built-in `skill` tool;
 - a `fetch` that adds the gateway key and enforces the model pin;
 - title, summary and compaction turned off, so there are no extra or smaller-model calls.
 
@@ -101,6 +101,7 @@ The tests run the deployed bundle in Miniflare, as Console's agent tests do. `@c
 - a person removed from the workspace: the next turn ends the conversation without a model call;
 - the output gate;
 - the email path, from signature to registration to reply; a DMARC failure that waits for a sign-in, then is answered once after the claim;
+- the reply tool: one reply per email (a second call refused), the same text after a crash with no second model call, only the verified sender as recipient, the nudge and busy reply when there is none; a non-member's turn offers no account tool, and the non-member cap;
 - failing closed without the gateway key;
 - image checks: type by magic bytes, EXIF/XMP/text removed for PNG, JPEG and WebP, damage and oversize refused;
 - uploads: chat token, origin, 413, 415 and the 5-image cap. The model receives the stripped bytes;
@@ -116,9 +117,11 @@ They make no network or model calls. `test/*.local.ts` scripts, which are git-ig
 Each email conversation is bound to the first address that writes in it. Nightmail registers every message (`registerConversation` with the message ID) and decides from the message it stored whom the conversation is for: `member`, `non_member`, `pending_signin` or `unverified`.
 
 - **Every later message is checked again.** It must come from that address and still verify as the same person. Anything else (another sender, a message that no longer verifies, a closed conversation) goes to a conversation of its own and never touches the session or its account.
-- **Only a member gets a model turn.**
-  - `pending_signin` and `unverified` get the same fixed reply, so it never says whether an account exists: sign in to continue (`<Nightmail>/support/continue/<conversation>`), or confirm the address. The answer waits. A claim (the person's own sign-in) wakes this Worker, which reads Nightmail's scope and answers the waiting messages once each; the next email checks again if a wake was lost. A confirmation proves the address only: the waiting messages get the `non_member` reply.
-  - `non_member` (no account, or no workspace) gets a fixed reply.
+- **A member and a non-member get a model turn; a DMARC failure doesn't.**
+  - `member`: their own account, with the tools their role reads (the owner/admin ones only for an owner or admin of a workspace in scope).
+  - `non_member` (no account, or no workspace): general answers only, with `reply` and `file_ticket` and no tool that reads an account; 5 a day per address, then the busy reply.
+  - `pending_signin` and `unverified` get the same fixed reply, so it never says whether an account exists: sign in to continue (`<Nightmail>/support/continue/<conversation>`), or confirm the address. The answer waits. A claim (the person's own sign-in) wakes this Worker, which reads Nightmail's scope and answers the waiting messages once each; the next email checks again if a wake was lost. A confirmation proves the address only: the waiting messages are answered as a non-member.
+- **An email answer is the `reply` tool's text.** The model calls it once; the call freezes the text into the answer's work item (after the output gate: a held reply freezes the fixed held note and files one ticket), a second call is refused, and nothing it writes as text is sent. The answer is sent after the turn, only to the sender. A turn that ends without a reply gets one hidden nudge, then the busy reply and a ticket.
 - **Access that ends mid-conversation** (Nightmail's scope says `shrunk`): a fixed reply that the conversation ended, then it closes.
 - **Tickets from unverified senders** lead with "UNVERIFIED SENDER" and name no customer.
 - **Links in email replies** must point to Nightmail's own sites, or the reply is held.
@@ -146,7 +149,7 @@ Nightmail's staff Support inbox (`/support` in the dashboard, `api/src/support-i
 ## Limits and retention
 
 - **Daily caps** (`src/limits.ts`; override each with a `LIMIT_*` var). The budgets are separate, so one can't starve another:
-  - model turns: 1,500 a day, and 100 per person;
+  - model turns: 1,500 a day, 100 per person, and 5 per address without an account (`LIMIT_TURNS_PER_NON_MEMBER`);
   - tickets: a 60-a-day reserve for verified customers, 40 a day per intake address for everyone else, and 3 per customer or DMARC-passing sender;
   - mail: 20 a day per DMARC-passing sender, 30 per address for all unauthenticated mail together (a spoofed From can't spread across keys), and 2,000 in total;
   - confirm links: 3 per address a day, at most one an hour per open confirmation. Later mail from the address joins the open confirmation and is answered once it's confirmed.
